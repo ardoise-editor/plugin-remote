@@ -3,6 +3,7 @@
 //! `~/.ssh/config` apply). A remote file is copied to a local folder, opened
 //! there like any file, and sent back each time it is saved.
 
+mod settings;
 mod ssh;
 mod text;
 
@@ -19,7 +20,7 @@ use text::t;
 
 const PANEL: &str = "remote";
 /// The largest file opened.
-const MAX_BYTES: usize = 50 * 1024 * 1024;
+const SETTINGS: &str = "settings";
 
 /// A local copy and the remote file it goes back to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,10 +56,19 @@ struct Remote {
     entries: Vec<Entry>,
     error: Option<String>,
     french: bool,
+    /// The page of Preferences › Plugins › Remote Files.
+    page: settings::Page,
     runtime: tokio::runtime::Runtime,
 }
 
 impl Remote {
+    /// What the page changed is kept.
+    fn keep_settings(&mut self, host: &Host) {
+        if self.page.keep(&self.data_dir).is_err() {
+            host.error(t(self.french, "not_saved"));
+        }
+    }
+
     fn new() -> Self {
         Remote {
             data_dir: PathBuf::new(),
@@ -68,6 +78,7 @@ impl Remote {
             entries: Vec::new(),
             error: None,
             french: false,
+            page: settings::Page::default(),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -131,7 +142,10 @@ impl Remote {
 
     /// Copies the file here and opens the copy.
     fn open(&mut self, host: &Host, file: RemoteFile) {
-        let (bytes, date) = match self.runtime.block_on(ssh::download(&file, MAX_BYTES)) {
+        let (bytes, date) = match self.runtime.block_on(ssh::download(
+            &file,
+            settings::value(0) as usize * 1024 * 1024,
+        )) {
             Ok(found) => found,
             // A whole name that is a folder: its entries are listed.
             Err(e) if e == ssh::IS_FOLDER => {
@@ -276,6 +290,8 @@ impl Plugin for Remote {
     fn initialize(&mut self, host: &Host, params: &InitializeParams) {
         self.data_dir = params.data_dir.clone();
         self.french = params.settings.locale.starts_with("fr");
+        self.page.french = self.french;
+        self.page.load(&self.data_dir);
         self.kept = std::fs::read_to_string(self.kept_file())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -296,13 +312,61 @@ impl Plugin for Remote {
         }
     }
 
+    fn settings_mode(&mut self, host: &Host, draft: bool) {
+        self.page.waits = draft;
+        if draft {
+            host.settings_pending(SETTINGS, self.page.pending());
+        }
+    }
+
+    fn settings_apply(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.keep_settings(host);
+            host.settings_pending(SETTINGS, 0);
+        }
+    }
+
+    fn settings_cancel(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.page.cancel();
+            host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, self.page.view());
+        }
+    }
+
+    fn settings_reset(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.page.reset();
+            host.settings_pending(SETTINGS, self.page.pending());
+            host.render(SETTINGS, self.page.view());
+        }
+    }
+
     fn panel_opened(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            host.render(SETTINGS, self.page.view());
+            return;
+        }
         if panel == PANEL {
             host.render(PANEL, self.view());
         }
     }
 
     fn ui_event(&mut self, host: &Host, event: &UiEvent) {
+        if event.panel == SETTINGS {
+            if self
+                .page
+                .event(&event.action, event.text().unwrap_or_default())
+            {
+                if self.page.waits {
+                    host.settings_pending(SETTINGS, self.page.pending());
+                } else {
+                    self.keep_settings(host);
+                }
+                host.render(SETTINGS, self.page.view());
+            }
+            return;
+        }
         match event.action.as_str() {
             "host" => {
                 self.host = event.text().unwrap_or_default().to_string();
@@ -346,6 +410,8 @@ impl Plugin for Remote {
 
     fn settings_changed(&mut self, host: &Host, settings: &Settings) {
         self.french = settings.locale.starts_with("fr");
+        self.page.french = self.french;
+        host.render(SETTINGS, self.page.view());
         host.render(PANEL, self.view());
     }
 }

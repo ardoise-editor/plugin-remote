@@ -20,6 +20,10 @@ pub fn t(french: bool, key: &str) -> &'static str {
             "Not sent to the server (the local copy is saved)",
             "Pas envoyé au serveur (la copie locale est enregistrée)",
         ),
+        "not_saved" => (
+            "The settings could not be saved",
+            "Les réglages n'ont pas pu être enregistrés",
+        ),
         _ => ("", ""),
     };
     if french {
@@ -34,6 +38,7 @@ mod tests {
     #[test]
     fn every_text_exists_in_both_languages() {
         for key in [
+            "not_saved",
             "host",
             "folder",
             "go",
