@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "ardoise-plugin"
-version = "0.14.0"
-source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.14.0#1717de791855815bbbba54321d782290681d482d"
+version = "0.19.0"
+source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.19.0#9b4f96394c094d7ff59c4d2ce63a3fa888332075"
 dependencies = [
  "serde",
  "serde_json",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-remote"
-version = "1.1.4"
+version = "1.2.0"
 dependencies = [
  "ardoise-plugin",
  "serde",

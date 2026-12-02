@@ -1,7 +1,7 @@
 {
   "id": "ardoise.remote",
   "name": { "en": "Remote Files", "fr": "Fichiers distants" },
-  "version": "1.1.4",
+  "version": "1.2.0",
   "api": 1,
   "description": {
     "en": "Open and edit files of another machine over SSH: they go back at each save",
@@ -17,7 +17,8 @@
       { "id": "remote.open", "title": { "en": "Remote Files: Open over SSH…", "fr": "Fichiers distants : ouvrir par SSH…" } }
     ],
     "panels": [
-      { "id": "remote", "title": { "en": "Remote Files", "fr": "Fichiers distants" }, "icon": "", "location": "sidebar" }
+      { "id": "remote", "title": { "en": "Remote Files", "fr": "Fichiers distants" }, "icon": "", "location": "sidebar" },
+      { "id": "settings", "title": { "en": "Remote Files", "fr": "Fichiers distants" }, "location": "settings" }
     ]
   }
 }

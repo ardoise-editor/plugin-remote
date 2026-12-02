@@ -102,7 +102,7 @@ async fn run(
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=10",
+            &format!("ConnectTimeout={}", crate::settings::value(1)),
             "-o",
             "ServerAliveInterval=15",
             host,
@@ -140,9 +140,10 @@ async fn run(
         let mut err = Vec::new();
         stderr.read_to_end(&mut err).await.map(|_| err)
     };
-    let (sent, out, err) = tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        tokio::join!(write_in, read_out, read_err)
-    })
+    let (sent, out, err) = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::settings::value(2)),
+        async { tokio::join!(write_in, read_out, read_err) },
+    )
     .await
     .map_err(|_| "the server did not answer in time".to_string())?;
     sent.map_err(|e| format!("ssh: {e}"))?;
