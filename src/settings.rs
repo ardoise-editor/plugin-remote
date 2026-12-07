@@ -45,8 +45,8 @@ pub const SPECS: [Spec; 3] = [
         id: "answer_secs",
         title: ("Wait for an answer", "Attente d'une réponse"),
         help: (
-            "How long a listing, a download or a save may take before it is given up.",
-            "Combien de temps une liste, un téléchargement ou un enregistrement peut durer avant d'être abandonné.",
+            "How long the server may stay silent, during a listing, a download or a save, before it is given up.",
+            "Combien de temps le serveur peut rester silencieux, pendant une liste, un téléchargement ou un enregistrement, avant d'abandonner.",
         ),
         values: &[30, 60, 120, 300, 600],
         unit: ("seconds", "secondes"),
