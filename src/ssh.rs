@@ -1,13 +1,14 @@
-//! Files on another machine, over SSH: the system's `ssh` does the work (so
-//! keys, the agent and `~/.ssh/config` apply). A remote file is copied to a
-//! local folder, edited there, and sent back each time it is saved.
+//! The files of a machine, through its shell: short scripts for `sh`, which
+//! any machine has. (Those that let nobody in their shell: [`crate::sftp`].)
 
 use std::cell::Cell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// A file on a machine: `host` is what `ssh` accepts (`user@host`, a name of
-/// `~/.ssh/config`, `ssh://user@host:port`).
+use crate::conn::{program, Conn, Job};
+
+/// A file on a machine: `host` is the key of the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteFile {
     pub host: String,
@@ -19,7 +20,38 @@ pub struct RemoteFile {
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
+    pub is_link: bool,
+    pub size: Option<u64>,
+    /// When it was last changed, in seconds.
+    pub date: Option<u64>,
 }
+
+impl Entry {
+    /// From the mode of the system (`st_mode`).
+    pub fn new(name: &str, mode: u32, size: u64, date: u64) -> Entry {
+        Entry {
+            name: name.to_string(),
+            is_dir: mode & 0o170_000 == 0o040_000,
+            is_link: mode & 0o170_000 == 0o120_000,
+            size: Some(size),
+            date: Some(date),
+        }
+    }
+}
+
+/// Something found by a search: a path from the folder searched, with the
+/// line and its text when it is in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub path: String,
+    pub is_dir: bool,
+    pub line: Option<(usize, String)>,
+}
+
+/// The most a search finds.
+pub const MOST_FOUND: usize = 500;
+/// The folders a search does not go in.
+pub const NOT_SEARCHED: [&str; 2] = [".git", "node_modules"];
 
 /// What the file was on the machine when it was last the same here: how its
 /// bytes add up (as `cksum` says it), and its date where there is no `cksum`.
@@ -27,6 +59,16 @@ pub struct Entry {
 pub struct Known {
     pub sum: Option<String>,
     pub date: Option<u64>,
+}
+
+/// What a file is written over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Over {
+    Anything,
+    /// Nothing: there must be no such file.
+    Nothing,
+    /// The file that was read.
+    This(Known),
 }
 
 /// Why something was not done.
@@ -44,15 +86,27 @@ pub enum Fail {
     Cut,
     /// The file was opened, and not written to its end.
     Partial,
+    Exists,
+    Denied,
     Timeout,
     BadHost,
+    /// The machine wanted none of the keys and passwords.
+    Refused,
+    /// The user did not say yes to a machine that is not known.
+    NotTrusted,
+    /// The machine is not the one that was known.
+    HostChanged,
+    /// The user gave it up.
+    Stopped,
+    /// It cannot be done on a machine without a shell.
+    NoShell,
     /// What `ssh` or the machine said.
     Said(String),
 }
 
 impl Fail {
     /// The words the remote scripts say it with.
-    const WORDS: [(&'static str, Fail); 7] = [
+    const WORDS: [(&'static str, Fail); 9] = [
         ("ardoise-folder", Fail::Folder),
         ("ardoise-not-a-file", Fail::NotAFile),
         ("ardoise-missing", Fail::Missing),
@@ -60,6 +114,8 @@ impl Fail {
         ("ardoise-changed", Fail::Changed),
         ("ardoise-cut", Fail::Cut),
         ("ardoise-partial", Fail::Partial),
+        ("ardoise-exists", Fail::Exists),
+        ("ardoise-denied", Fail::Denied),
     ];
 
     fn read(said: &str) -> Fail {
@@ -71,7 +127,20 @@ impl Fail {
             .map_or_else(|| Fail::Said(said.to_string()), |(_, fail)| fail)
     }
 
-    pub fn text(&self, french: bool) -> String {
+    /// Why `ssh` did not connect, from what it said.
+    pub fn of_ssh(said: &str) -> Fail {
+        if said.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            Fail::HostChanged
+        } else if said.contains("Host key verification failed") {
+            Fail::NotTrusted
+        } else if said.contains("Permission denied (") || said.contains("Too many authentication") {
+            Fail::Refused
+        } else {
+            Fail::Said(said.trim().to_string())
+        }
+    }
+
+    pub fn text(&self) -> String {
         let key = match self {
             Fail::Said(said) => return said.clone(),
             Fail::Folder => "is_folder",
@@ -83,18 +152,20 @@ impl Fail {
             Fail::Partial => "partial",
             Fail::Timeout => "timeout",
             Fail::BadHost => "bad_host",
+            Fail::Exists => "exists",
+            Fail::Denied => "denied",
+            Fail::Refused => "refused",
+            Fail::NotTrusted => "not_trusted",
+            Fail::HostChanged => "host_changed",
+            Fail::Stopped => "stopped",
+            Fail::NoShell => "no_shell",
         };
-        crate::text::t(french, key).to_string()
+        crate::text::t(key).to_string()
     }
 }
 
-/// What `ssh` is run as (`ARDOISE_SSH` says another program, for tests).
-fn program() -> String {
-    std::env::var("ARDOISE_SSH").unwrap_or_else(|_| "ssh".to_string())
-}
-
 /// Whether `host` can be given to `ssh` without being taken for an option.
-pub fn valid_host(host: &str) -> bool {
+fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('-')
         && !host.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -242,36 +313,57 @@ fn after_mark<'a>(bytes: &'a [u8], mark: &str) -> Option<&'a [u8]> {
     Some(&bytes[at + line.len()..])
 }
 
-/// Runs `script` on the machine and returns what it printed, `limit` bytes
-/// at most. It is given up when nothing goes one way or the other for as
-/// long as the settings say.
+/// The command that runs `script` through a connection.
+fn command(conn: &Conn, script: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program());
+    command
+        .args(conn.args())
+        .args(conn.machine.args())
+        .arg(for_any_shell(script));
+    command
+}
+
+/// Waits until nothing moved for as long as the settings say.
+pub async fn idle(moved: &Cell<Instant>) {
+    let most = Duration::from_secs(crate::settings::value(2));
+    loop {
+        let left = most.saturating_sub(moved.get().elapsed());
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left).await;
+    }
+}
+
+/// What a script takes and how long it may be silent.
+enum Input<'a> {
+    None,
+    /// The same, for what may search long before it says anything.
+    Patient,
+    Bytes(&'a mut (dyn Read + Send)),
+}
+
+/// Runs `script` on the machine; `take` is given what it prints.
 async fn run(
-    host: &str,
+    conn: &Conn,
+    job: &Job,
     script: &str,
-    input: Option<Vec<u8>>,
-    limit: usize,
-) -> Result<Vec<u8>, Fail> {
+    input: Input<'_>,
+    mut take: impl FnMut(&[u8]) -> Result<(), Fail>,
+) -> Result<(), Fail> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     /// What a machine may print before the answer.
     const GREETING: usize = 64 * 1024;
-    if !valid_host(host) {
-        return Err(Fail::BadHost);
-    }
     let mark = mark();
     let script = format!("echo {mark}; echo {mark} >&2; {script}");
     let said = |e: std::io::Error| Fail::Said(format!("ssh: {e}"));
-    let mut child = tokio::process::Command::new(program())
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            &format!("ConnectTimeout={}", crate::settings::value(1)),
-            "-o",
-            "ServerAliveInterval=15",
-            host,
-            &for_any_shell(&script),
-        ])
-        .stdin(if input.is_some() {
+    let patient = matches!(input, Input::Patient);
+    let bytes = match input {
+        Input::Bytes(bytes) => Some(bytes),
+        _ => None,
+    };
+    let mut child = command(conn, &script)
+        .stdin(if bytes.is_some() {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
@@ -286,15 +378,24 @@ async fn run(
     let mut stderr = child.stderr.take().ok_or_else(nothing)?;
     let mut stdin = child.stdin.take();
     let moved = Cell::new(Instant::now());
+    let went = |n: usize| {
+        moved.set(Instant::now());
+        job.moved(n);
+    };
     let write_in = async {
         let mut sent = Ok(());
-        if let (Some(bytes), Some(stdin)) = (input, stdin.as_mut()) {
-            for chunk in bytes.chunks(64 * 1024) {
-                sent = stdin.write_all(chunk).await;
+        if let (Some(bytes), Some(stdin)) = (bytes, stdin.as_mut()) {
+            let mut chunk = vec![0; 64 * 1024];
+            loop {
+                let n = bytes.read(&mut chunk).map_err(said)?;
+                if n == 0 {
+                    break;
+                }
+                sent = stdin.write_all(&chunk[..n]).await;
                 if sent.is_err() {
                     break;
                 }
-                moved.set(Instant::now());
+                went(n);
             }
         }
         drop(stdin.take());
@@ -302,16 +403,24 @@ async fn run(
         Ok(sent)
     };
     let read_out = async {
-        let mut out = Vec::new();
+        let mut before = Some(Vec::new());
         let mut chunk = vec![0; 64 * 1024];
         loop {
-            match stdout.read(&mut chunk).await.map_err(said)? {
-                0 => return Ok(out),
-                n => out.extend_from_slice(&chunk[..n]),
+            let n = stdout.read(&mut chunk).await.map_err(said)?;
+            if n == 0 {
+                return Ok(before.is_none());
             }
-            moved.set(Instant::now());
-            if out.len() > limit + GREETING {
-                return Err(Fail::TooLarge);
+            went(n);
+            let Some(greeting) = &mut before else {
+                take(&chunk[..n])?;
+                continue;
+            };
+            greeting.extend_from_slice(&chunk[..n]);
+            if let Some(rest) = after_mark(greeting, &mark) {
+                take(rest)?;
+                before = None;
+            } else if greeting.len() > GREETING {
+                return Err(nothing());
             }
         }
     };
@@ -320,19 +429,10 @@ async fn run(
         stderr.read_to_end(&mut err).await.map_err(said)?;
         Ok(err)
     };
-    let idle = async {
-        let most = Duration::from_secs(crate::settings::value(2));
-        loop {
-            let left = most.saturating_sub(moved.get().elapsed());
-            if left.is_zero() {
-                return;
-            }
-            tokio::time::sleep(left).await;
-        }
-    };
-    let (sent, out, err) = tokio::select! {
+    let (sent, answered, err) = tokio::select! {
         done = async { tokio::try_join!(write_in, read_out, read_err) } => done?,
-        () = idle => return Err(Fail::Timeout),
+        () = idle(&moved), if !patient => return Err(Fail::Timeout),
+        () = job.until_stopped() => return Err(Fail::Stopped),
     };
     let status = child.wait().await.map_err(said)?;
     if !status.success() {
@@ -343,11 +443,32 @@ async fn run(
         });
     }
     sent.map_err(said)?;
-    let out = after_mark(&out, &mark).ok_or_else(nothing)?;
-    if out.len() > limit {
-        return Err(Fail::TooLarge);
-    }
-    Ok(out.to_vec())
+    answered.then_some(()).ok_or_else(nothing)
+}
+
+/// What `script` prints, `limit` bytes at most.
+async fn output(
+    conn: &Conn,
+    job: &Job,
+    script: &str,
+    input: Input<'_>,
+    limit: usize,
+) -> Result<Vec<u8>, Fail> {
+    let mut out = Vec::new();
+    run(conn, job, script, input, |bytes| {
+        out.extend_from_slice(bytes);
+        if out.len() > limit {
+            return Err(Fail::TooLarge);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(out)
+}
+
+/// Whether the machine lets the user in its shell.
+pub async fn has_shell(conn: &Conn, job: &Job) -> Result<(), Fail> {
+    output(conn, job, "true", Input::None, 64).await.map(|_| ())
 }
 
 /// The shell code that puts a path in `$p`, `~` being the home folder.
@@ -359,57 +480,103 @@ fn set_path(path: &str) -> String {
     }
 }
 
+/// Folders first, then by name.
+pub fn sort(entries: &mut [Entry]) {
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
+}
+
 /// The folder (as the machine spells it: `.` becomes the full path) and its
-/// entries, folders first.
-pub async fn list(host: &str, dir: &str) -> Result<(String, Vec<Entry>), Fail> {
-    let script = format!("{}cd -- \"$p\" && pwd && ls -1Ap", set_path(dir));
-    let out = run(host, &script, None, 8 << 20).await?;
+/// entries.
+pub async fn list(conn: &Conn, job: &Job, dir: &str) -> Result<(String, Vec<Entry>), Fail> {
+    // `s mode size date name`, the mode in hexadecimal or in octal as `stat`
+    // gives it here; `l name` where there is no `stat`; `d name` for the
+    // links to folders.
+    let script = format!(
+        "{}cd -- \"$p\" || exit 1; if [ ! -r . ]; then echo ardoise-denied >&2; exit 1; fi; pwd; \
+         all() {{ find . ! -name . -prune -exec \"$@\" {{}} + 2>/dev/null; }}; \
+         if stat -c %f . >/dev/null 2>&1; then all stat -c 'x %f %s %Y %n'; \
+         elif stat -f %p . >/dev/null 2>&1; then all stat -f 'o %p %z %m %N'; \
+         else ls -1Ap | sed 's/^/l /'; fi; \
+         find . ! -name . -prune -type l -exec sh -c 'for f; do if [ -d \"$f\" ]; then printf \"d %s\\n\" \"$f\"; fi; done' sh {{}} + 2>/dev/null; true",
+        set_path(dir)
+    );
+    let out = output(conn, job, &script, Input::None, 64 << 20).await?;
     let text = String::from_utf8_lossy(&out).into_owned();
-    let mut lines = text.lines();
-    let resolved = lines.next().unwrap_or("/").to_string();
-    let mut entries: Vec<Entry> = lines
-        .filter(|l| !l.is_empty())
-        .map(|l| match l.strip_suffix('/') {
-            Some(name) => Entry {
-                name: name.to_string(),
-                is_dir: true,
-            },
-            None => Entry {
-                name: l.to_string(),
-                is_dir: false,
-            },
-        })
-        .collect();
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok((resolved, entries))
+    let (resolved, rest) = text.split_once('\n').unwrap_or((&text, ""));
+    Ok((resolved.to_string(), entries(rest)))
+}
+
+fn entries(text: &str) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut folders = std::collections::HashSet::new();
+    let own = |name: &str| name.strip_prefix("./").unwrap_or(name).to_string();
+    for line in text.lines() {
+        let Some((what, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let radix = match what {
+            "x" => 16,
+            "o" => 8,
+            "d" => {
+                folders.insert(own(rest));
+                continue;
+            }
+            "l" => {
+                entries.push(Entry {
+                    name: rest.trim_end_matches('/').to_string(),
+                    is_dir: rest.ends_with('/'),
+                    is_link: false,
+                    size: None,
+                    date: None,
+                });
+                continue;
+            }
+            // The rest of a name on two lines.
+            _ => continue,
+        };
+        let mut parts = rest.splitn(4, ' ');
+        let mode = parts
+            .next()
+            .and_then(|m| u32::from_str_radix(m, radix).ok());
+        let size = parts.next().and_then(|n| n.parse().ok());
+        let date = parts.next().and_then(|n| n.parse().ok());
+        if let (Some(mode), Some(size), Some(date), Some(name)) = (mode, size, date, parts.next()) {
+            entries.push(Entry::new(&own(name), mode, size, date));
+        }
+    }
+    for entry in &mut entries {
+        entry.is_dir |= folders.contains(&entry.name);
+    }
+    sort(&mut entries);
+    entries
 }
 
 /// The shell code that prints the date of `$p` (seconds), on a GNU or a BSD
 /// system.
 const DATE: &str = "stat -L -c %Y -- \"$p\" 2>/dev/null || stat -L -f %m -- \"$p\" 2>/dev/null";
 
+/// The shell code that leaves unless `$p` is a file.
+const IS_FILE: &str = "if [ -d \"$p\" ]; then echo ardoise-folder >&2; exit 1; fi; \
+     if [ ! -e \"$p\" ]; then echo ardoise-missing >&2; exit 1; fi; \
+     if [ ! -f \"$p\" ]; then echo ardoise-not-a-file >&2; exit 1; fi; ";
+
 /// The bytes of a file, its whole path, and what it is now.
-pub async fn download(
-    file: &RemoteFile,
+pub async fn read(
+    conn: &Conn,
+    job: &Job,
+    path: &str,
     limit: usize,
-) -> Result<(RemoteFile, Vec<u8>, Known), Fail> {
+) -> Result<(String, Vec<u8>, Known), Fail> {
     /// The path and the date do not count in the limit.
     const HEAD: usize = 8 * 1024;
     let script = format!(
-        "{}if [ -d \"$p\" ]; then echo ardoise-folder >&2; exit 1; fi; \
-         if [ ! -e \"$p\" ]; then echo ardoise-missing >&2; exit 1; fi; \
-         if [ ! -f \"$p\" ]; then echo ardoise-not-a-file >&2; exit 1; fi; \
-         d=$(cd -- \"${{p%/*}}/\" && pwd) || exit 1; p=${{d%/}}/${{p##*/}}; \
+        "{}{IS_FILE}d=$(cd -- \"${{p%/*}}/\" && pwd) || exit 1; p=${{d%/}}/${{p##*/}}; \
          n=$(wc -c < \"$p\") || exit 1; \
          if [ $n -gt {limit} ]; then echo ardoise-too-large >&2; exit 1; fi; \
          printf '%s\\n' \"$p\"; d=$({DATE}); echo $d; cat -- \"$p\"",
-        set_path(&file.path)
+        set_path(path)
     );
-    let out = run(&file.host, &script, None, limit + HEAD).await?;
+    let out = output(conn, job, &script, Input::None, limit + HEAD).await?;
     let mut parts = out.splitn(3, |b| *b == b'\n');
     let mut line = || {
         parts
@@ -426,82 +593,190 @@ pub async fn download(
         sum: Some(sum(&bytes)),
         date,
     };
-    let host = file.host.clone();
-    Ok((RemoteFile { host, path }, bytes, known))
+    Ok((path, bytes, known))
 }
 
-/// Sends the bytes to the file, unless it is not what it was (`known`; none:
-/// whatever it is). Returns what it is now. The bytes go to a file of their
-/// own first, private, and to the file once they are all there: a line that
-/// is cut leaves the file as it was. It is written in place, so that it
-/// keeps its owner, its rights and its links.
-pub async fn upload(file: &RemoteFile, bytes: Vec<u8>, known: &Known) -> Result<Known, Fail> {
+/// The bytes of a file of any size, as they come.
+pub async fn fetch(
+    conn: &Conn,
+    job: &Job,
+    path: &str,
+    take: impl FnMut(&[u8]) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    let script = format!("{}{IS_FILE}cat -- \"$p\"", set_path(path));
+    run(conn, job, &script, Input::None, take).await
+}
+
+/// Writes the `len` bytes of `from` to the file, if it is what is expected.
+/// Returns its date. The bytes go to a file of their own first, private, and
+/// to the file once they are all there: a line that is cut leaves the file as
+/// it was. It is written in place, so that it keeps its owner, its rights and
+/// its links.
+pub async fn write(
+    conn: &Conn,
+    job: &Job,
+    path: &str,
+    (from, len): (&mut (dyn Read + Send), u64),
+    over: &Over,
+) -> Result<Option<u64>, Fail> {
     let changed = "echo ardoise-changed >&2; exit 1";
-    let there = format!("if [ ! -e \"$p\" ]; then {changed}; fi; ");
-    let by_date = known.date.map_or(String::new(), |date| {
-        format!("d=$({DATE}); if [ -n \"$d\" ] && [ \"$d\" != {date} ]; then {changed}; fi; ")
-    });
-    let check = match &known.sum {
-        Some(sum) => format!(
-            "{there}set -- $(cksum < \"$p\" 2>/dev/null); if [ -n \"$1\" ]; then \
-             if [ \"$1 $2\" != {} ]; then {changed}; fi; else {by_date}:; fi; ",
-            quote(sum)
-        ),
-        None if known.date.is_some() => format!("{there}{by_date}"),
-        None => String::new(),
+    let check = match over {
+        Over::Anything => String::new(),
+        Over::Nothing => {
+            "if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo ardoise-exists >&2; exit 1; fi; ".into()
+        }
+        Over::This(known) => {
+            let there = format!("if [ ! -e \"$p\" ]; then {changed}; fi; ");
+            let by_date = known.date.map_or(String::new(), |date| {
+                format!(
+                    "d=$({DATE}); if [ -n \"$d\" ] && [ \"$d\" != {date} ]; then {changed}; fi; "
+                )
+            });
+            match &known.sum {
+                Some(sum) => format!(
+                    "{there}set -- $(cksum < \"$p\" 2>/dev/null); if [ -n \"$1\" ]; then \
+                     if [ \"$1 $2\" != {} ]; then {changed}; fi; else {by_date}:; fi; ",
+                    quote(sum)
+                ),
+                None => format!("{there}{by_date}"),
+            }
+        }
     };
+    // A big one goes beside the file: there is room for it there if anywhere.
+    let (first, second) = ("\"${TMPDIR:-/tmp}/ardoise.XXXXXX\"", "\"$p.XXXXXX\"");
+    let (first, second) = if len > 16 << 20 {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let early = if *over == Over::Nothing { &check } else { "" };
     let script = format!(
-        "{}t=$(mktemp \"${{TMPDIR:-/tmp}}/ardoise.XXXXXX\" 2>/dev/null) || t=$(mktemp \"$p.XXXXXX\") || exit 1; \
+        "{}if [ -d \"$p\" ]; then echo ardoise-folder >&2; exit 1; fi; {early}\
+         t=$(mktemp {first} 2>/dev/null) || t=$(mktemp {second}) || exit 1; \
          trap 'rm -f \"$t\"' EXIT; trap 'exit 1' HUP INT TERM PIPE; \
          cat > \"$t\" || exit 1; \
-         if [ $(wc -c < \"$t\") -ne {} ]; then rm -f \"$t\"; echo ardoise-cut >&2; exit 1; fi; \
+         if [ $(wc -c < \"$t\") -ne {len} ]; then rm -f \"$t\"; echo ardoise-cut >&2; exit 1; fi; \
          {check}trap '' HUP INT TERM PIPE; \
          ( : >> \"$p\" ) || exit 1; \
          cat \"$t\" > \"$p\" || {{ echo ardoise-partial >&2; exit 1; }}; \
          {DATE}; true",
-        set_path(&file.path),
-        bytes.len(),
+        set_path(path),
     );
-    let sum = sum(&bytes);
-    let out = run(&file.host, &script, Some(bytes), 64).await?;
-    Ok(Known {
-        sum: Some(sum),
-        date: String::from_utf8_lossy(&out).trim().parse().ok(),
+    let out = output(conn, job, &script, Input::Bytes(from), 64).await?;
+    Ok(String::from_utf8_lossy(&out).trim().parse().ok())
+}
+
+/// The shell code that leaves if there is something at `$p`.
+const IS_FREE: &str =
+    "if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo ardoise-exists >&2; exit 1; fi; ";
+
+pub async fn make_folder(conn: &Conn, job: &Job, path: &str) -> Result<(), Fail> {
+    let script = format!("{}{IS_FREE}mkdir -- \"$p\"", set_path(path));
+    output(conn, job, &script, Input::None, 64)
+        .await
+        .map(|_| ())
+}
+
+/// Moves a file or a folder, never over another.
+pub async fn rename(conn: &Conn, job: &Job, from: &str, to: &str) -> Result<(), Fail> {
+    let script = format!(
+        "{}f=$p; {}{IS_FREE}mv -- \"$f\" \"$p\"",
+        set_path(from),
+        set_path(to)
+    );
+    output(conn, job, &script, Input::None, 64)
+        .await
+        .map(|_| ())
+}
+
+/// Deletes a file, or a folder with what it holds. A link goes, not what it
+/// leads to.
+pub async fn remove(conn: &Conn, job: &Job, path: &str) -> Result<(), Fail> {
+    let script = format!("{}rm -rf -- \"$p\"", set_path(path));
+    output(conn, job, &script, Input::Patient, 64)
+        .await
+        .map(|_| ())
+}
+
+/// The shell code that goes through what is under `$p`, short of the
+/// folders that are not searched.
+fn under(dir: &str) -> String {
+    let names = NOT_SEARCHED.map(|n| format!("-name {n}")).join(" -o ");
+    format!(
+        "{}cd -- \"$p\" || exit 1; find . -type d \\( {names} \\) -prune -o ",
+        set_path(dir)
+    )
+}
+
+/// The files and the folders whose name holds `text` (or is what it says,
+/// with `*` and `?`), whatever the case.
+pub async fn find(conn: &Conn, job: &Job, dir: &str, text: &str) -> Result<Vec<Found>, Fail> {
+    let script = format!(
+        "{}! -name . -iname {} -exec sh -c 'for f; do if [ -d \"$f\" ]; then printf \"%s/\\n\" \"$f\"; else printf \"%s\\n\" \"$f\"; fi; done' sh {{}} + 2>/dev/null | head -n {MOST_FOUND}",
+        under(dir),
+        quote(&pattern(text)),
+    );
+    let out = output(conn, job, &script, Input::Patient, 16 << 20).await?;
+    let found = String::from_utf8_lossy(&out);
+    Ok(found
+        .lines()
+        .filter_map(|l| l.strip_prefix("./"))
+        .map(|l| Found {
+            path: l.trim_end_matches('/').to_string(),
+            is_dir: l.ends_with('/'),
+            line: None,
+        })
+        .collect())
+}
+
+/// The pattern of a name: what was typed if it is one, else anything around.
+pub fn pattern(text: &str) -> String {
+    if text.contains(['*', '?']) {
+        return text.to_string();
+    }
+    let text = text.replace('\\', "\\\\").replace('[', "\\[");
+    format!("*{text}*")
+}
+
+/// The lines that hold `text`, whatever the case, in the files of text.
+pub async fn grep(conn: &Conn, job: &Job, dir: &str, text: &str) -> Result<Vec<Found>, Fail> {
+    let script = format!(
+        "i=; if echo a | grep -I a >/dev/null 2>&1; then i=-I; fi; \
+         {}-type f -size -20480 -exec grep -nHFi $i -e {} {{}} + 2>/dev/null | cut -c1-400 | head -n {MOST_FOUND}",
+        under(dir),
+        quote(text),
+    );
+    let out = output(conn, job, &script, Input::Patient, 16 << 20).await?;
+    let found = String::from_utf8_lossy(&out);
+    Ok(found.lines().filter_map(line_found).collect())
+}
+
+/// `./path:12:text`, the path being as long as it must.
+fn line_found(line: &str) -> Option<Found> {
+    let rest = line.strip_prefix("./")?;
+    rest.match_indices(':').find_map(|(at, _)| {
+        let (number, text) = rest[at + 1..].split_once(':')?;
+        Some(Found {
+            path: rest[..at].to_string(),
+            is_dir: false,
+            line: Some((number.parse().ok()?, text.trim().to_string())),
+        })
     })
 }
 
+/// The arguments of `ssh` for a terminal in a folder.
+pub fn terminal(conn: &Conn, dir: &str) -> Vec<String> {
+    let script = format!("{}cd -- \"$p\"; exec \"${{SHELL:-sh}}\" -l", set_path(dir));
+    let mut args = conn.args();
+    args.push("-tt".to_string());
+    args.extend(conn.machine.args());
+    args.push(for_any_shell(&script));
+    args
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// The tests that stand in for `ssh` share the variable that says which.
-    pub(crate) static SSH: Mutex<()> = Mutex::new(());
-
-    /// A program that runs the command it is given on this machine, as an
-    /// `ssh` would on the other. `$HOME` is its folder; the machine `talks`
-    /// greets first, the machine `cuts` hangs up after 100 000 bytes.
-    pub(crate) fn fake_ssh(dir: &std::path::Path) -> PathBuf {
-        let script = dir.join("fake-ssh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n# ssh -o a -o b -o c host command\nshift 6\nhost=\"$1\"\nshift\nHOME=$(dirname \"$0\")\nexport HOME\ncd \"$HOME\"\ncase $host in\ndown) echo 'no route' >&2; exit 255;;\ntalks) echo Welcome; echo Welcome >&2;;\ncuts) head -c 100000 | sh -c \"$1\"; exit 255;;\nesac\nexec sh -c \"$1\"\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        script
-    }
-
-    fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    }
 
     #[test]
     fn a_machine_and_a_path_are_named_in_the_ways_ssh_git_and_people_do() {
@@ -590,138 +865,40 @@ pub(crate) mod tests {
         assert!(tried > 0);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn folders_are_listed_and_files_read_whatever_the_machine_says_first() {
-        let _guard = SSH.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("ARDOISE_SSH", fake_ssh(dir.path()));
-        let site = dir.path().join("site");
-        std::fs::create_dir_all(site.join("sub dir")).unwrap();
-        std::fs::write(site.join("b.txt"), "bee\n").unwrap();
-        std::fs::write(site.join(".hidden"), "").unwrap();
-        std::fs::write(site.join("it's.txt"), "quote\n").unwrap();
-        let on = |host: &str, path: &str| RemoteFile {
-            host: host.into(),
-            path: path.into(),
+    fn entries_are_read_as_each_stat_gives_them() {
+        let names = |text: &str| -> Vec<(String, bool, bool, Option<u64>)> {
+            entries(text)
+                .into_iter()
+                .map(|e| (e.name, e.is_dir, e.is_link, e.size))
+                .collect()
         };
-        runtime().block_on(async {
-            for (host, path) in [
-                ("me@box", site.to_str().unwrap()),
-                ("talks", "~/site"),
-                ("talks", "site/sub dir/.."),
-            ] {
-                let (resolved, entries) = list(host, path).await.unwrap();
-                assert_eq!(
-                    std::fs::canonicalize(&resolved).unwrap(),
-                    std::fs::canonicalize(&site).unwrap()
-                );
-                let names: Vec<(&str, bool)> = entries
-                    .iter()
-                    .map(|e| (e.name.as_str(), e.is_dir))
-                    .collect();
-                assert_eq!(
-                    names,
-                    vec![
-                        ("sub dir", true),
-                        (".hidden", false),
-                        ("b.txt", false),
-                        ("it's.txt", false)
-                    ]
-                );
-            }
-            // However it is named, a file has one whole path.
-            let (first, bytes, known) = download(&on("talks", "~/site/b.txt"), 99).await.unwrap();
-            assert_eq!(bytes, b"bee\n");
-            assert_eq!(known.sum, Some(sum(b"bee\n")));
-            assert!(known.date.is_some());
-            for same in ["site/b.txt", "site/sub dir/../b.txt"] {
-                let (file, ..) = download(&on("talks", same), 99).await.unwrap();
-                assert_eq!(file, first, "{same}");
-            }
-            let (_, bytes, _) = download(&on("me@box", "site/it's.txt"), 99).await.unwrap();
-            assert_eq!(bytes, b"quote\n");
-            // What is not a file that can be read says so.
-            let no = |path: &'static str, limit| async move {
-                download(&on("talks", path), limit).await.unwrap_err()
-            };
-            assert_eq!(no("site/b.txt", 2).await, Fail::TooLarge);
-            assert_eq!(no("site", 99).await, Fail::Folder);
-            assert_eq!(no("site/none", 99).await, Fail::Missing);
-            assert_eq!(no("/dev/null", 99).await, Fail::NotAFile);
-            let down = list("down", "/").await.unwrap_err();
-            assert_eq!(down, Fail::Said("no route".into()));
-        });
-        std::env::remove_var("ARDOISE_SSH");
+        let wanted = vec![
+            ("a dir".to_string(), true, false, Some(4096)),
+            ("link".to_string(), true, true, Some(5)),
+            ("b.txt".to_string(), false, false, Some(12)),
+        ];
+        let gnu =
+            "x 81a4 12 1700000000 ./b.txt\nx a1ff 5 1 ./link\nx 41ed 4096 1 ./a dir\nd ./link\n";
+        let bsd = "o 100644 12 1700000000 ./b.txt\no 120755 5 1 ./link\no 40755 4096 1 ./a dir\nd ./link\nrest of a name\n";
+        assert_eq!(names(gnu), wanted);
+        assert_eq!(names(bsd), wanted);
+        let plain = names("l sub/\nl f\n");
+        assert_eq!(plain[0], ("sub".to_string(), true, false, None));
+        assert_eq!(plain[1], ("f".to_string(), false, false, None));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_file_is_written_in_place_whole_or_not_at_all() {
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        let _guard = SSH.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("ARDOISE_SSH", fake_ssh(dir.path()));
-        let real = dir.path().join("real.txt");
-        std::fs::write(&real, "one\n").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
-        symlink("real.txt", dir.path().join("link.txt")).unwrap();
-        let inode = std::fs::metadata(&real).unwrap().ino();
-        let on = |host: &str| RemoteFile {
-            host: host.into(),
-            path: "~/link.txt".into(),
-        };
-        let text = || std::fs::read_to_string(&real).unwrap();
-        runtime().block_on(async {
-            let (_, _, known) = download(&on("talks"), 99).await.unwrap();
-            let newer = upload(&on("talks"), b"two\n".to_vec(), &known)
-                .await
-                .unwrap();
-            assert_eq!(text(), "two\n");
-            assert_eq!(newer.sum, Some(sum(b"two\n")));
-            // The link is one still, the file has its inode and its rights.
-            assert!(dir.path().join("link.txt").is_symlink());
-            let meta = std::fs::metadata(&real).unwrap();
-            assert_eq!((meta.ino(), meta.mode() & 0o777), (inode, 0o640));
-            // The line is cut on the way.
-            let cut = upload(&on("cuts"), vec![b'z'; 1 << 20], &newer).await;
-            assert!(cut.is_err(), "{cut:?}");
-            assert_eq!(text(), "two\n");
-            // Someone changed it, in the same second: nothing is overwritten.
-            std::fs::write(&real, "TWO\n").unwrap();
-            let mine = || b"mine\n".to_vec();
-            let refused = upload(&on("talks"), mine(), &newer).await;
-            assert_eq!(refused, Err(Fail::Changed));
-            assert_eq!(text(), "TWO\n");
-            // The date alone (a copy made before 1.2.1).
-            let old = Known {
-                sum: None,
-                date: Some(5),
-            };
-            let refused = upload(&on("talks"), mine(), &old).await;
-            assert_eq!(refused, Err(Fail::Changed));
-            // Deleted there: a change too. Sent anyway, it is there again.
-            std::fs::remove_file(&real).unwrap();
-            let refused = upload(&on("talks"), mine(), &newer).await;
-            assert_eq!(refused, Err(Fail::Changed));
-            upload(&on("talks"), mine(), &Known::default())
-                .await
-                .unwrap();
-            assert_eq!(text(), "mine\n");
-            // A folder closed to writing, with a file that is not.
-            let closed = dir.path().join("closed");
-            std::fs::create_dir(&closed).unwrap();
-            std::fs::write(closed.join("f"), "old").unwrap();
-            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let file = RemoteFile {
-                host: "box".into(),
-                path: "~/closed/f".into(),
-            };
-            let sent = upload(&file, mine(), &Known::default()).await;
-            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(sent.is_ok(), "{sent:?}");
-            assert_eq!(std::fs::read_to_string(closed.join("f")).unwrap(), "mine\n");
-        });
-        std::env::remove_var("ARDOISE_SSH");
+    fn what_is_found_is_read_whatever_the_path() {
+        let line = |text: &str| line_found(text).map(|f| (f.path, f.line));
+        let found = |path: &str, n, text: &str| Some((path.into(), Some((n, text.into()))));
+        assert_eq!(
+            line("./a/b.rs:12:  let x: u8;"),
+            found("a/b.rs", 12, "let x: u8;")
+        );
+        assert_eq!(line("./a:b:3:c"), found("a:b", 3, "c"));
+        assert_eq!(line("Binary file"), None);
+        assert_eq!(pattern("a[1]"), "*a\\[1]*");
+        assert_eq!(pattern("*.rs"), "*.rs");
     }
 }

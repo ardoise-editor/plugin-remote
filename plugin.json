@@ -1,24 +1,77 @@
 {
   "id": "ardoise.remote",
-  "name": { "en": "Remote Files", "fr": "Fichiers distants" },
-  "version": "1.2.1",
+  "name": {
+    "en": "Remote Files",
+    "fr": "Fichiers distants"
+  },
+  "version": "1.3.0",
   "api": 1,
   "description": {
-    "en": "Open and edit files of another machine over SSH: they go back at each save",
-    "fr": "Ouvrir et modifier les fichiers d'une autre machine par SSH : ils repartent à chaque enregistrement"
+    "en": "The files of other machines over SSH or SFTP: open and edit them (they go back at each save), manage them, search them, and open a terminal there",
+    "fr": "Les fichiers d'autres machines par SSH ou SFTP : les ouvrir et les modifier (ils repartent à chaque enregistrement), les gérer, y chercher, et ouvrir un terminal"
   },
   "author": "Ardoise Editor",
   "repository": "ardoise-editor/plugin-remote",
   "license": "MIT",
-  "command": ["bin/remote"],
-  "events": ["file_saved"],
+  "command": [
+    "bin/remote"
+  ],
+  "events": [
+    "file_opened",
+    "file_saved",
+    "file_closed"
+  ],
   "contributes": {
     "commands": [
-      { "id": "remote.open", "title": { "en": "Remote Files: Open over SSH…", "fr": "Fichiers distants : ouvrir par SSH…" } }
+      {
+        "id": "remote.open",
+        "title": {
+          "en": "Remote Files: Show",
+          "fr": "Fichiers distants : afficher"
+        }
+      },
+      {
+        "id": "remote.machine",
+        "title": {
+          "en": "Remote Files: New Machine…",
+          "fr": "Fichiers distants : nouvelle machine…"
+        }
+      },
+      {
+        "id": "remote.terminal",
+        "title": {
+          "en": "Remote Files: Terminal",
+          "fr": "Fichiers distants : terminal"
+        }
+      }
     ],
     "panels": [
-      { "id": "remote", "title": { "en": "Remote Files", "fr": "Fichiers distants" }, "icon": "", "location": "sidebar" },
-      { "id": "settings", "title": { "en": "Remote Files", "fr": "Fichiers distants" }, "location": "settings" }
+      {
+        "id": "remote",
+        "title": {
+          "en": "Remote Files",
+          "fr": "Fichiers distants"
+        },
+        "icon": "",
+        "location": "sidebar"
+      },
+      {
+        "id": "terminal",
+        "title": {
+          "en": "Remote Terminal",
+          "fr": "Terminal distant"
+        },
+        "icon": "",
+        "location": "bottom"
+      },
+      {
+        "id": "settings",
+        "title": {
+          "en": "Remote Files",
+          "fr": "Fichiers distants"
+        },
+        "location": "settings"
+      }
     ]
   }
 }
