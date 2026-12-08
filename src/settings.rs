@@ -18,7 +18,7 @@ pub struct Spec {
     pub default: u64,
 }
 
-pub const SPECS: [Spec; 3] = [
+pub const SPECS: [Spec; 4] = [
     Spec {
         id: "max_mb",
         title: ("Largest file opened", "Plus gros fichier ouvert"),
@@ -52,10 +52,21 @@ pub const SPECS: [Spec; 3] = [
         unit: ("seconds", "secondes"),
         default: 120,
     },
+    Spec {
+        id: "keep_days",
+        title: ("Copies of closed files", "Copies des fichiers fermés"),
+        help: (
+            "How long the copy of a remote file stays on this computer once it is closed and sent back.",
+            "Combien de temps la copie d'un fichier distant reste sur cet ordinateur une fois fermé et renvoyé.",
+        ),
+        values: &[0, 1, 7, 30, 365],
+        unit: ("days", "jours"),
+        default: 0,
+    },
 ];
 
 const NOTHING: u64 = u64::MAX;
-static NOW: [AtomicU64; 3] = [const { AtomicU64::new(NOTHING) }; 3];
+static NOW: [AtomicU64; 4] = [const { AtomicU64::new(NOTHING) }; 4];
 
 /// What the setting number `i` is now (its default until it is read).
 pub fn value(i: usize) -> u64 {
@@ -67,6 +78,10 @@ pub fn value(i: usize) -> u64 {
 
 fn label(spec: &Spec, value: u64, french: bool) -> String {
     let unit = if french { spec.unit.1 } else { spec.unit.0 };
+    if spec.id == "keep_days" && value == 0 {
+        let at_once = ("Deleted at once", "Supprimées aussitôt");
+        return (if french { at_once.1 } else { at_once.0 }).to_string();
+    }
     if unit.is_empty() {
         value.to_string()
     } else {
@@ -78,8 +93,8 @@ fn label(spec: &Spec, value: u64, french: bool) -> String {
 pub struct Page {
     pub french: bool,
     pub waits: bool,
-    kept: [u64; 3],
-    draft: [u64; 3],
+    kept: [u64; 4],
+    draft: [u64; 4],
 }
 
 impl Default for Page {
