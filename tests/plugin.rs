@@ -374,7 +374,7 @@ fn a_terminal_opens_in_the_folder_shown() {
     editor.does("remote", "typed_go", json!("box:~/www"));
     editor.hears(RENDER, "This folder is empty");
     editor.does("remote", "terminal", Value::Null);
-    editor.hears(SHOW_PANEL, "terminal");
+    editor.hears(OPEN_TAB, "terminal");
     let typed = json!({"kind": "input", "bytes": b"echo at-$(basename $PWD)\r"});
     editor.does("terminal", "screen", typed);
     editor.hears(RENDER, "at-www");

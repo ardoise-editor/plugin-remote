@@ -108,6 +108,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("add", "Add", "Ajouter"),
     ("refresh", "Refresh", "Actualiser"),
     ("terminal", "Terminal here", "Terminal ici"),
+    ("terminal_tab", "Remote Terminal", "Terminal distant"),
     ("more", "More", "Plus"),
     ("favorite_on", "Add to the favorites", "Ajouter aux favoris"),
     ("favorite_off", "Remove from the favorites", "Retirer des favoris"),

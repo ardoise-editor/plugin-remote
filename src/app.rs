@@ -1536,13 +1536,23 @@ impl App {
                 state.terminal = state.terminals.len() - 1;
                 state.terminals.len() == 1
             };
-            app.host.show_panel(TERMINAL);
-            app.draw_terminal();
+            app.show_terminal();
             if first {
                 app.follow_terminals();
             }
             Ok(())
         });
+    }
+
+    /// The terminals as a tab among the files: opened, or brought in front.
+    pub fn show_terminal(&self) {
+        if let Err(e) = self.host.open_tab(TERMINAL, t("terminal_tab")) {
+            self.host.error(e.message);
+            return;
+        }
+        // Drawn at once; the editor says when it is shown.
+        self.lock().terminal_shown = true;
+        self.draw_terminal();
     }
 
     pub fn draw_terminal(&self) {
