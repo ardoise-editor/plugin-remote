@@ -119,7 +119,7 @@ impl Plugin for Remote {
                 let at = app.lock().at.clone();
                 match at {
                     Some(place) => app.open_terminal(place),
-                    None => host.show_panel(TERMINAL),
+                    None => app.show_terminal(),
                 }
             }
             _ => {}
@@ -171,10 +171,8 @@ impl Plugin for Remote {
 
     fn panel_closed(&mut self, host: &Host, panel: &str) {
         let app = self.app(host);
-        match panel {
-            PANEL => app.lock().panel_shown = false,
-            TERMINAL => app.lock().terminal_shown = false,
-            _ => {}
+        if panel == PANEL {
+            app.lock().panel_shown = false;
         }
     }
 
@@ -182,6 +180,7 @@ impl Plugin for Remote {
     fn tab_closed(&mut self, host: &Host, tab: &str) {
         let app = self.app(host);
         match tab {
+            TERMINAL => app.lock().terminal_shown = false,
             MACHINE => app.lock().form = None,
             NAME => app.lock().naming = None,
             // Nothing was answered: a no.
