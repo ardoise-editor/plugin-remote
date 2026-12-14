@@ -1,6 +1,6 @@
 [package]
 name = "ardoise-remote"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 rust-version = "1.90"
 publish = false
@@ -12,7 +12,7 @@ name = "remote"
 path = "src/main.rs"
 
 [dependencies]
-ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.22.0" }
+ardoise-plugin = { git = "https://github.com/ardoise-editor/plugin-sdk", tag = "v0.25.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "3"
@@ -22,10 +22,12 @@ portable-pty = "0.9.0"
 vt100 = "0.18.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["apple-native"] }
+keyring-core = "1"
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
+keyring-core = "1"
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust", "vendored"] }
 
 [dev-dependencies]
 tempfile = "3"
