@@ -4,7 +4,7 @@
     "en": "Remote Files",
     "fr": "Fichiers distants"
   },
-  "version": "1.4.0",
+  "version": "1.4.1",
   "api": 1,
   "description": {
     "en": "The files of other machines over SSH or SFTP: open and edit them (they go back at each save), manage them, search them, and open a terminal there",

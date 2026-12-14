@@ -5,8 +5,8 @@
 mod store {
     const SERVICE: &str = "Ardoise remote files";
 
-    fn entry(account: &str) -> Option<keyring::Entry> {
-        keyring::Entry::new(SERVICE, account).ok()
+    fn entry(account: &str) -> Option<keyring_core::Entry> {
+        super::new_entry(SERVICE, account).ok()
     }
 
     pub fn set(account: &str, secret: &str) -> bool {
@@ -54,3 +54,20 @@ mod store {
 }
 
 pub use store::{delete, get, set};
+
+/// An entry of the secret store of the system, which is reached on first use (and again
+/// after a failure: a session service may start late).
+#[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
+fn new_entry(service: &str, user: &str) -> keyring_core::Result<keyring_core::Entry> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READY: AtomicBool = AtomicBool::new(false);
+    if !READY.load(Ordering::Acquire) {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new()?;
+        #[cfg(target_os = "linux")]
+        let store = dbus_secret_service_keyring_store::Store::new()?;
+        keyring_core::set_default_store(store);
+        READY.store(true, Ordering::Release);
+    }
+    keyring_core::Entry::new(service, user)
+}
